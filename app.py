@@ -716,3 +716,9 @@ st.caption(
     "Oracle Global Investor • Alpha Vantage • SEC EDGAR • Yahoo Finance. "
     "Липсващите данни не се заменят с измислени стойности."
 )
+if mode == "Анализ на акция":
+    if "analysis" in st.session_state:
+        from valuation import render_valuation
+        pro_symbol, pro_t, pro_f = st.session_state["analysis"]
+        render_valuation(pro_symbol, pro_t, pro_f, av, API)
+        
