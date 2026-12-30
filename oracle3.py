@@ -27,11 +27,52 @@ def av(symbol,function,key):
         return d,''
     except Exception as e: return {},str(e)
 @st.cache_data(ttl=1800,show_spinner=False)
-def prices(s): return yf.Ticker(s).history(period='5y',auto_adjust=True)
-@st.cache_data(ttl=86400,show_spinner=False)
+def prices(s):
+    errors=[]
+    def clean(h):
+        if isinstance(h.columns,pd.MultiIndex): h.columns=h.columns.get_level_values(0)
+        cols=['Open','High','Low','Close','Volume']
+        if not set(cols).issubset(h.columns): raise ValueError('Липсват OHLCV')
+        h=h[cols].apply(pd.to_numeric,errors='coerce').dropna(subset=['Close','High','Low'])
+        h.index=pd.to_datetime(h.index,utc=True).tz_convert(None)
+        h=h.sort_index(); h=h[~h.index.duplicated(keep='last')]
+        if h.empty: raise ValueError('Празна история')
+        return h
+    for label,fn in [('Yahoo history',lambda:yf.Ticker(s).history(period='5y',auto_adjust=False,raise_errors=True)),('Yahoo download',lambda:yf.download(s,period='5y',auto_adjust=False,progress=False,threads=False))]:
+        try: return clean(fn())
+        except Exception as e: errors.append(label+': '+type(e).__name__+' '+str(e)[:160])
+    # Stooq uses exchange-specific suffixes; do not substitute ADRs.
+    suffix={'.DE':'.de','.L':'.uk'}
+    base,sep,ext=s.rpartition('.')
+    code=base.lower()+suffix.get('.'+ext,'') if sep and '.'+ext in suffix else s.lower()+'.us' if not sep and '=' not in s else None
+    if code:
+        try:
+            from io import StringIO
+            r=requests.get('https://stooq.com/q/d/l/',params={'s':code,'i':'d'},timeout=15); r.raise_for_status()
+            h=pd.read_csv(StringIO(r.text),parse_dates=['Date']).set_index('Date'); h=clean(h)
+            if (pd.Timestamp.now(tz='UTC').tz_localize(None)-h.index[-1]).days>10: raise ValueError('Остарели цени')
+            h.attrs['source']='Stooq (провери валутата и корекциите)'; return h.tail(1300)
+        except Exception as e: errors.append('Stooq: '+type(e).__name__+' '+str(e)[:160])
+    raise ValueError(' | '.join(errors))
+@st.cache_data(ttl=1800,show_spinner=False)
 def metadata(s):
     try: return yf.Ticker(s).info
     except Exception: return {}
+
+@st.cache_data(ttl=1800,show_spinner=False)
+def yahoo_reports(s,currency):
+    ticker=yf.Ticker(s)
+    mapping=[{'totalRevenue':['Total Revenue'],'netIncome':['Net Income'],'ebit':['EBIT','Operating Income'],'ebitda':['EBITDA'],'grossProfit':['Gross Profit'],'incomeTaxExpense':['Tax Provision'],'incomeBeforeTax':['Pretax Income'],'interestExpense':['Interest Expense'],'sellingGeneralAndAdministrative':['Selling General And Administration']}, {'totalAssets':['Total Assets'],'totalShareholderEquity':['Stockholders Equity'],'totalLiabilities':['Total Liabilities Net Minority Interest'],'totalCurrentAssets':['Current Assets'],'totalCurrentLiabilities':['Current Liabilities'],'retainedEarnings':['Retained Earnings'],'commonStockSharesOutstanding':['Ordinary Shares Number'],'shortLongTermDebtTotal':['Total Debt'],'longTermDebt':['Long Term Debt'],'currentDebt':['Current Debt'],'cashAndCashEquivalentsAtCarryingValue':['Cash And Cash Equivalents'],'currentNetReceivables':['Accounts Receivable','Receivables'],'propertyPlantEquipment':['Net PPE']}, {'operatingCashflow':['Operating Cash Flow'],'capitalExpenditures':['Capital Expenditure'],'depreciationDepletionAndAmortization':['Depreciation And Amortization','Depreciation Amortization Depletion']}]
+    result=[]
+    for frame,fields in zip([ticker.income_stmt,ticker.balance_sheet,ticker.cashflow],mapping):
+        rows={}
+        for col in frame.columns:
+            date=pd.Timestamp(col).strftime('%Y-%m-%d'); row={'reportedCurrency':currency}
+            for key,names in fields.items():
+                row[key]=next((num(frame.loc[n,col]) for n in names if n in frame.index and valid(frame.loc[n,col])),N)
+            rows[date]=row
+        result.append(rows)
+    return result
 @st.cache_data(ttl=3600,show_spinner=False)
 def fx(a,b):
     if not a or not b: return N
@@ -67,14 +108,20 @@ def dcf(fcf,shares,g,r,t,years=10):
     flows=[fcf*(1+g)**i for i in range(1,years+1)]
     return (sum(x/(1+r)**i for i,x in enumerate(flows,1))+flows[-1]*(1+t)/(r-t)/(1+r)**years)/shares
 
-@st.cache_data(ttl=86400,show_spinner=False)
+@st.cache_data(ttl=900,show_spinner=False)
 def fundamentals(s,p):
     from valuation import sec_data,sec_value
     reports=[]; errors=[]
     for endpoint in ('INCOME_STATEMENT','BALANCE_SHEET','CASH_FLOW'):
-        data,error=av(s,endpoint,API); reports.append({x['fiscalDateEnding']:x for x in data.get('annualReports',[]) if 'fiscalDateEnding' in x}); errors.extend([error] if error else [])
+        data,error=av(s,endpoint,API) if '.' not in s else ({},'Международен тикер: Yahoo отчети'); reports.append({x['fiscalDateEnding']:x for x in data.get('annualReports',[]) if 'fiscalDateEnding' in x}); errors.extend([error] if error else [])
+    m=metadata(s); source='Alpha Vantage'
+    if '.' in s or not set(reports[0])&set(reports[1])&set(reports[2]):
+        try:
+            yr=yahoo_reports(s,m.get('financialCurrency'))
+            if set(yr[0])&set(yr[1])&set(yr[2]): reports=yr; source='Yahoo Finance'
+        except Exception as e: errors.append('Yahoo отчети: '+type(e).__name__)
     inc,bal,cf=reports; dates=sorted(set(inc)&set(bal)&set(cf),reverse=True); m=metadata(s); currency=m.get('currency'); reportcurrency=inc[dates[0]].get('reportedCurrency') if dates else None; conversion=fx(reportcurrency,currency); usd=fx(currency,'USD')
-    f={'Източник':'Alpha Vantage','Диагностика':errors,'Валута':currency,'Валута на отчета':reportcurrency,'FX':conversion,'Отчет':dates[0] if dates else 'Няма данни','Beta':num(m.get('beta')),'Капитализация USD':num(m.get('marketCap'))*usd*(.01 if currency=='GBp' else 1) if currency!='GBp' else num(m.get('marketCap'))*fx('GBP','USD'),'Сектор':m.get('sector','')}
+    f={'Източник':source,'Диагностика':errors,'Валута':currency,'Валута на отчета':reportcurrency,'FX':conversion,'Отчет':dates[0] if dates else 'Няма данни','Beta':num(m.get('beta')),'Капитализация USD':num(m.get('marketCap'))*usd*(.01 if currency=='GBp' else 1) if currency!='GBp' else num(m.get('marketCap'))*fx('GBP','USD'),'Сектор':m.get('sector','')}
     keys=['ROIC %','ROE %','ROA %','PEG (годишен исторически)','EPS CAGR 3г. %','Piotroski F-Score','Beneish M','Altman Z','Нетен дълг/EBITDA','FCF','Акции','Graham Number','Нормализиран FCF','WACC','Цена на дълга','Дълг','Данък','Капитализация','FCFE','FCFF','Парични средства']
     f.update({k:N for k in keys})
     if not dates: return f
@@ -100,14 +147,14 @@ def fundamentals(s,p):
     if not valid(f['Капитализация USD']): f['Капитализация USD']=market*fx(reportcurrency,'USD')
     return f
 
-st.title('Oracle Global Investor PRO 3.0')
+st.title('Oracle Global Investor PRO 3.1')
 with st.sidebar:
     g=st.slider('FCF растеж %',-10,30,8)/100; terminal=st.slider('Терминален растеж %',0.,5.,2.5)/100; rf=st.slider('Безрискова доходност %',0.,10.,4.)/100; erp=st.slider('Рискова премия %',1.,12.,5.)/100; beta_default=st.number_input('Резервна Beta',0.,5.,1.); model=st.radio('DCF модел',['FCF proxy / Ke','FCFF / WACC']); alt=st.selectbox('Altman приложимост',['Неустановена','Приложим','Неприложим']); st.caption('Допусканията са общи за сканираните компании. Altman се настройва според конкретната компания.')
 
 def assess(s):
     h=prices(s)
     if h.empty: raise ValueError('Няма цени')
-    t=technical(h); f=fundamentals(s,t['Цена']); beta=f['Beta'] if valid(f['Beta']) else beta_default; ke=rf+beta*erp; debt=f['Дълг']; market=f['Капитализация']; kd=f['Цена на дълга']; tax=f['Данък']; wacc=ke if debt==0 else div(market*ke+debt*kd*(1-tax),market+debt); f['WACC']=wacc*100; f['Ke']=ke*100
+    t=technical(h); t['Източник на цени']=h.attrs.get('source','Yahoo Finance'); f=fundamentals(s,t['Цена']); beta=f['Beta'] if valid(f['Beta']) else beta_default; ke=rf+beta*erp; debt=f['Дълг']; market=f['Капитализация']; kd=f['Цена на дълга']; tax=f['Данък']; wacc=ke if debt==0 else div(market*ke+debt*kd*(1-tax),market+debt); f['WACC']=wacc*100; f['Ke']=ke*100
     def value(growth):
         if model=='FCFF / WACC':
             enterprise=dcf(f['FCFF'],1,growth,wacc,terminal); return div(enterprise-debt+f['Парични средства'],f['Акции'])*f['FX']
@@ -125,8 +172,9 @@ if mode=='Анализ':
     if 'symbol3' in st.session_state:
         s=st.session_state['symbol3']
         try:
-            t,f,checks,score,coverage,fair,mos,scenarios=assess(s); st.header(s); st.metric('Цена',fmt(t['Цена'])); st.metric('Oracle Score',f'{score:.0f}/100'); st.metric('Покритие',f'{coverage:.0f}%'); st.metric('DCF',fmt(fair)); st.metric('Вход с 20% запас',fmt(fair*.8)); st.metric('MOS %',fmt(mos)); st.write('Потвърден кандидат' if score==100 else 'Няма потвърден пълен сигнал'); st.dataframe(pd.DataFrame({'Сценарий':['Песимистичен','Базов','Оптимистичен'],'DCF':scenarios})); st.dataframe(pd.DataFrame({'Критерий':list(checks),'Статус':['Няма данни' if x is None else 'Да' if x else 'Не' for x in checks.values()]})); st.line_chart(t['Графика']); st.dataframe(pd.DataFrame([{'Показател':k,'Стойност':str(v)} for k,v in f.items()])); entry=t['Съпротива']; stop=entry-2*t['ATR']; st.write('Технически вход',fmt(entry),'Стоп',fmt(stop),'Цел 3:1',fmt(entry+3*(entry-stop)))
-            render_valuation(s,t,f,av,API)
+            t,f,checks,score,coverage,fair,mos,scenarios=assess(s); st.header(s); st.caption(t['Източник на цени']); st.metric('Цена',fmt(t['Цена'])); st.metric('Oracle Score',f'{score:.0f}/100' if coverage>=90 else 'Недостатъчни данни'); st.metric('Покритие',f'{coverage:.0f}%'); st.metric('DCF',fmt(fair)); st.metric('Вход с 20% запас',fmt(fair*.8)); st.metric('MOS %',fmt(mos)); st.write('Потвърден кандидат' if score==100 else 'Няма потвърден пълен сигнал'); st.dataframe(pd.DataFrame({'Сценарий':['Песимистичен','Базов','Оптимистичен'],'DCF':scenarios})); st.dataframe(pd.DataFrame({'Критерий':list(checks),'Статус':['Няма данни' if x is None else 'Да' if x else 'Не' for x in checks.values()]})); st.line_chart(t['Графика']); st.dataframe(pd.DataFrame([{'Показател':k,'Стойност':str(v)} for k,v in f.items()])); entry=t['Съпротива']; stop=entry-2*t['ATR']; st.write('Технически вход',fmt(entry),'Стоп',fmt(stop),'Цел 3:1',fmt(entry+3*(entry-stop)))
+            if '.' not in s: render_valuation(s,t,f,av,API)
+            else: st.info('Старият разширен модул използва Alpha Vantage и не се стартира за международни тикери.')
         except Exception as e: st.error(str(e))
 elif mode=='Скенер / TOP 10':
     regions={'САЩ':'MSFT,GOOGL,AMZN,NVDA,MU,V,CME','Европа':'SAP.DE,ASML.AS,ENI.MI,NOVO-B.CO','Азия':'7203.T,000660.KS,005930.KS,9988.HK','Канада':'CSU.TO,ATD.TO,SHOP.TO','Австралия':'BHP.AX,CSL.AX,REA.AX'}; region=st.selectbox('Регион',list(regions)); symbols=st.text_area('Тикери',regions[region]); limit=st.slider('Максимум тикери',1,20,6)
@@ -134,12 +182,12 @@ elif mode=='Скенер / TOP 10':
         rows=[]; tickers=list(dict.fromkeys(x.strip().upper() for x in symbols.split(',') if x.strip()))[:limit]; progress=st.progress(0)
         for i,s in enumerate(tickers):
             try:
-                t,f,ch,score,cov,fair,mos,_=assess(s); rows.append({'Тикер':s,'Цена':t['Цена'],'Валута':f['Валута'],'Score':score,'Покритие %':cov,'DCF':fair,'Вход':fair*.8,'MOS %':mos,'RSI':t['RSI'],'Пълен сигнал':score==100})
+                t,f,ch,score,cov,fair,mos,_=assess(s); rows.append({'Тикер':s,'Цена':t['Цена'],'Валута':f['Валута'],'Score':score if cov>=90 else N,'Покритие %':cov,'DCF':fair,'Вход':fair*.8,'MOS %':mos,'RSI':t['RSI'],'Пълен сигнал':score==100})
             except Exception as e: rows.append({'Тикер':s,'Грешка':str(e)})
             progress.progress((i+1)/len(tickers))
         st.session_state['scan3']=pd.DataFrame(rows)
     if 'scan3' in st.session_state:
-        df=st.session_state['scan3']; df=df.sort_values(['Score','Покритие %'],ascending=False) if 'Score' in df else df; st.dataframe(df.head(10)); st.download_button('CSV',df.to_csv(index=False),'oracle_scan.csv')
+        df=st.session_state['scan3']; df=df.sort_values(['Score','Покритие %'],ascending=False) if 'Score' in df else df; st.dataframe(df); st.subheader('TOP 10 (покритие ≥90%)'); st.dataframe(df[df['Score'].notna()].head(10)) if 'Score' in df else st.info('Няма валидни кандидати'); st.download_button('CSV',df.to_csv(index=False),'oracle_scan.csv')
     st.caption('Регионални примерни списъци, не всички световни акции. Alpha Vantage може да ограничи заявките.')
 elif mode=='Портфолио':
     upload=st.file_uploader('Възстанови портфолио CSV',type='csv'); initial=pd.read_csv(upload) if upload else pd.DataFrame({'Тикер':['NVDA'],'Брой':[6.],'Покупна цена':[126.]}); portfolio=st.data_editor(initial,num_rows='dynamic'); st.download_button('Запази портфолио CSV',portfolio.to_csv(index=False),'portfolio.csv')
@@ -155,5 +203,4 @@ else:
     s=st.text_input('Тикер','MSFT'); fee=st.number_input('Разход на сделка %',0.,5.,.1)/100
     if st.button('Тествай'):
         h=prices(s.upper()); c=h.Close; sma=c.rolling(200).mean(); signal=(c>sma)&(c.rolling(50).mean()>sma); position=signal.shift(1).fillna(False).astype(int); returns=c.pct_change().fillna(0)*position-position.diff().abs().fillna(0)*fee; equity=(1+returns).cumprod(); bench=(1+c.pct_change().fillna(0)).cumprod(); st.line_chart(pd.DataFrame({'Стратегия':equity,'Buy and hold':bench})); st.metric('Доходност %',fmt((equity.iloc[-1]-1)*100)); st.metric('Максимален спад %',fmt((equity/equity.cummax()-1).min()*100)); st.caption('Технически тест close-to-close с позиция от предходната сесия; не е тест на фундаменталния Oracle Score. Не моделира данъци и реално изпълнение.')
-st.caption('PRO 3.0 • FCF proxy не е точен FCFE. Разширеният стар модул остава отделна справка. Липсващи данни не са положителни сигнали.')
-
+st.caption('PRO 3.1 • FCF proxy не е точен FCFE. Разширеният стар модул остава отделна справка. Липсващи данни не са положителни сигнали.')
